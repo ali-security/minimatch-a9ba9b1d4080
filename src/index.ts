@@ -70,6 +70,9 @@ export interface MinimatchOptions {
   /**
    * A number indicating the level of optimization that should be done
    * to the pattern prior to parsing and using it for matches.
+   * At level 2 or higher, throws RangeError if splitting `**` and `..`
+   * would make more than `braceExpandMax` patterns, or add more than
+   * 1,000,000 path portions.
    */
   optimizationLevel?: number
   /** operating system platform */
@@ -86,6 +89,10 @@ export interface MinimatchOptions {
   windowsNoMagicRoot?: boolean
   /**
    * max number of `{...}` patterns to expand. Default 100_000.
+   *
+   * At `optimizationLevel` 2 or higher, this also limits the
+   * patterns made when `**` is followed by `..`. Over this limit,
+   * construction throws a RangeError.
    */
   braceExpandMax?: number
   /**
@@ -679,6 +686,13 @@ export class Minimatch {
   // **/*/<rest> -> */**/<rest> <== not valid because ** doesn't follow
   // this WOULD be allowed if ** did follow symlinks, or * didn't
   firstPhasePreProcess(globParts: string[][]) {
+    // each **/.. split doubles the patterns, and adds a copy of the
+    // whole pattern. Throw if either gets too large. A partial split
+    // would match some paths and not others, depending on which rows
+    // the pass reached first.
+    const { braceExpandMax = 100_000 } = this.options
+    let splitCells = 0
+    const maxSplitCells = 1_000_000
     let didSomething = false
     do {
       didSomething = false
@@ -711,11 +725,22 @@ export class Minimatch {
           ) {
             continue
           }
+          // Check before changing parts or allocating the new row.
+          const addedCells = parts.length - 1
+          if (
+            globParts.length >= braceExpandMax ||
+            splitCells + addedCells > maxSplitCells
+          ) {
+            throw new RangeError(
+              `optimizationLevel 2: too many patterns from '**/..'`,
+            )
+          }
           didSomething = true
           // edit parts in place, and push the new one
           parts.splice(gs, 1)
           const other = parts.slice(0)
           other[gs] = '**'
+          splitCells += addedCells
           globParts.push(other)
           gs--
         }
@@ -762,79 +787,54 @@ export class Minimatch {
   }
 
   // second phase: multi-pattern dedupes
-  // {<pre>/*/<rest>,<pre>/<p>/<rest>} -> <pre>/*/<rest>
   // {<pre>/<rest>,<pre>/<rest>} -> <pre>/<rest>
-  // {<pre>/**/<rest>,<pre>/<rest>} -> <pre>/**/<rest>
-  //
-  // {<pre>/**/<rest>,<pre>/**/<p>/<rest>} -> <pre>/**/<rest>
-  // ^-- not valid because ** doens't follow symlinks
+  // {<pre>/*/<rest>,<pre>/<p>/<rest>} -> <pre>/*/<rest>
   secondPhasePreProcess(globParts: string[][]): string[][] {
-    for (let i = 0; i < globParts.length - 1; i++) {
-      for (let j = i + 1; j < globParts.length; j++) {
-        const matched = this.partsMatch(
-          globParts[i],
-          globParts[j],
-          !this.preserveMultipleSlashes,
-        )
-        if (matched) {
-          globParts[i] = []
-          globParts[j] = matched
-          break
-        }
-      }
-    }
-    return globParts.filter(gs => gs.length)
-  }
+    const keys = new Set<string>()
+    const rows = globParts.filter(parts => {
+      const key = parts.join('/')
+      if (keys.has(key)) return false
+      keys.add(key)
+      return true
+    })
 
-  partsMatch(
-    a: string[],
-    b: string[],
-    emptyGSMatch: boolean = false,
-  ): false | string[] {
-    let ai = 0
-    let bi = 0
-    let result: string[] = []
-    let which: string = ''
-    while (ai < a.length && bi < b.length) {
-      if (a[ai] === b[bi]) {
-        result.push(which === 'b' ? b[bi] : a[ai])
-        ai++
-        bi++
-      } else if (emptyGSMatch && a[ai] === '**' && b[bi] === a[ai + 1]) {
-        result.push(a[ai])
-        ai++
-      } else if (emptyGSMatch && b[bi] === '**' && a[ai] === b[bi + 1]) {
-        result.push(b[bi])
-        bi++
-      } else if (
-        a[ai] === '*' &&
-        b[bi] &&
-        (this.options.dot || !b[bi].startsWith('.')) &&
-        b[bi] !== '**'
-      ) {
-        if (which === 'b') return false
-        which = 'a'
-        result.push(a[ai])
-        ai++
-        bi++
-      } else if (
-        b[bi] === '*' &&
-        a[ai] &&
-        (this.options.dot || !a[ai].startsWith('.')) &&
-        a[ai] !== '**'
-      ) {
-        if (which === 'a') return false
-        which = 'b'
-        result.push(b[bi])
-        ai++
-        bi++
-      } else {
-        return false
+    // A row is covered by another row that has `*` at some positions,
+    // and is the same at all others. Collect each distinct set of `*`
+    // positions, then look up each row with `*` put at those positions.
+    const stars = new Map<string, number[]>()
+    for (const parts of rows) {
+      const s: number[] = []
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i] === '*') s.push(i)
       }
+      if (s.length) stars.set(s.join(','), s)
     }
-    // if we fall out of the loop, it means they two are identical
-    // as long as their lengths match
-    return a.length === b.length && result
+    // Each row is checked against each set of `*` positions, so skip
+    // this if there are too many. The patterns match the same paths
+    // either way.
+    if (!stars.size || rows.length * stars.size > 100_000) return rows
+
+    const { dot } = this.options
+    return rows.filter(parts => {
+      for (const s of stars.values()) {
+        if (s[s.length - 1]! >= parts.length) continue
+        const c = [...parts]
+        let ok = true
+        let changed = false
+        for (const i of s) {
+          const p = parts[i]!
+          if (p === '*') continue
+          if (!p || p === '**' || (!dot && p.startsWith('.'))) {
+            ok = false
+            break
+          }
+          c[i] = '*'
+          changed = true
+        }
+        if (ok && changed && keys.has(c.join('/'))) return false
+      }
+      return true
+    })
   }
 
   parseNegate() {
